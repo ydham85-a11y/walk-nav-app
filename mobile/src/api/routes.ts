@@ -5,6 +5,7 @@ import {
   type CoursePreset,
   type DimensionKey,
   type OptionWeights,
+  type PlaceSearchResponse,
   type WalkOptions,
   type WalkRoutesRequest,
   type WalkRoutesResponse,
@@ -146,6 +147,20 @@ export function fetchWalkRoutes(
     },
     60_000,
   );
+}
+
+/** GET /api/places/search?q=...&lat=...&lon=... */
+export function searchPlaces(
+  query: string,
+  lat?: number,
+  lon?: number,
+  signal?: AbortSignal,
+): Promise<PlaceSearchResponse> {
+  const params = [`q=${encodeURIComponent(query.trim())}`];
+  if (typeof lat === 'number' && Number.isFinite(lat) && typeof lon === 'number' && Number.isFinite(lon)) {
+    params.push(`lat=${lat.toFixed(6)}`, `lon=${lon.toFixed(6)}`);
+  }
+  return requestJson<PlaceSearchResponse>(`/api/places/search?${params.join('&')}`, { signal }, 20_000);
 }
 
 export interface HealthResponse {

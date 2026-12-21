@@ -158,3 +158,23 @@ export interface CoursePreset {
   origin: LatLng;
   destination: LatLng;
 }
+
+/** 장소 검색 결과 한 건 (GET /api/places/search) */
+export interface Place {
+  name: string;
+  address: string;
+  lat: number;
+  lon: number;
+  /** nominatim | local */
+  source: string;
+}
+
+export interface PlaceSearchResponse {
+  places: Place[];
+}
+
+/** 출발지·도착지로 쓰는 좌표 + 표시 이름 */
+export interface Endpoint extends LatLng {
+  name: string;
+  address?: string;
+}

@@ -27,8 +27,10 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 try:  # 패키지로 import 될 때와 단독 스크립트일 때 모두 지원
+    from .cache import TTLCache
     from .scoring import ElevationSample, Route, Segment, segment_slopes
 except ImportError:  # pragma: no cover
+    from cache import TTLCache
     from scoring import ElevationSample, Route, Segment, segment_slopes
 
 DATA_PATH = Path(__file__).with_name("demo_source.json")
@@ -53,6 +55,36 @@ PRESET_MATCH_M = 350.0
 ELEVATION_SAMPLE_STEP_M = 25.0
 #: 실시간 경로 고도 샘플 간격(m)
 LIVE_ELEVATION_STEP_M = 50.0
+#: 인접 2차선 이상 차도 매칭 반경(m)
+ARTERIAL_NEARBY_RADIUS_M = 25.0
+#: 인접 차도 매칭으로 인정할 최소 병렬 구간 비율(0~1)
+ARTERIAL_NEARBY_MIN_FRACTION = 0.25
+#: lanes 태그가 없을 때 도로 위계로 추정하는 왕복 차로 수
+ARTERIAL_HIGHWAY_LANES: dict[str, int] = {
+    "trunk": 4,
+    "trunk_link": 2,
+    "primary": 4,
+    "primary_link": 2,
+    "secondary": 2,
+    "secondary_link": 2,
+    "tertiary": 2,
+    "tertiary_link": 2,
+}
+
+#: 외부 응답·경로 해석 TTL 캐시
+OVERPASS_CACHE_TTL_S = 120.0
+OSRM_CACHE_TTL_S = 120.0
+ELEVATION_CACHE_TTL_S = 300.0
+_overpass_cache = TTLCache(ttl=OVERPASS_CACHE_TTL_S, maxsize=64)
+_osrm_cache = TTLCache(ttl=OSRM_CACHE_TTL_S, maxsize=64)
+_elevation_cache = TTLCache(ttl=ELEVATION_CACHE_TTL_S, maxsize=128)
+
+
+def clear_caches() -> None:
+    """모듈 내 TTL 캐시 초기화(테스트·수동 리셋용)."""
+    _overpass_cache.clear()
+    _osrm_cache.clear()
+    _elevation_cache.clear()
 
 
 @dataclass(frozen=True)
@@ -455,6 +487,9 @@ def guess_road_env(seg: Segment) -> str:
         parts.append("한쪽 인도")
     elif sw == "no":
         parts.append("보도 없음")
+    if seg.arterial_nearby and seg.lanes is not None:
+        near_name = f" {seg.arterial_nearby_name}" if getattr(seg, "arterial_nearby_name", None) else ""
+        parts.append(f"옆 차도 왕복 {seg.lanes}차선{near_name}")
     if seg.has_stairs:
         parts.append("계단 있음")
     if seg.shaded:
@@ -464,6 +499,146 @@ def guess_road_env(seg: Segment) -> str:
 
 def _normalize_highway(tags: dict[str, Any]) -> str:
     return str(tags.get("highway", "")).strip().lower()
+
+
+def _is_arterial_roadway(seg: Segment) -> bool:
+    """인접 차도 매칭 후보: 2차선 이상이거나 큰길 위계인 차도 way."""
+    hw = (seg.highway or "").strip().lower()
+    if hw in {
+        "footway",
+        "pedestrian",
+        "path",
+        "cycleway",
+        "corridor",
+        "steps",
+        "living_street",
+        "service",
+        "track",
+        "motorway",
+        "motorway_link",
+    }:
+        return False
+    if seg.is_park:
+        return False
+    if seg.lanes is not None and seg.lanes >= 2:
+        return True
+    return hw in ARTERIAL_HIGHWAY_LANES
+
+
+def _inferred_lanes(seg: Segment) -> int:
+    if seg.lanes is not None and seg.lanes >= 2:
+        return int(seg.lanes)
+    return int(ARTERIAL_HIGHWAY_LANES.get((seg.highway or "").strip().lower(), 2))
+
+
+def _polyline_dir(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    """두 위경도 점 사이의 평면 근사 단위 방향 벡터(lat 기준 경도 보정)."""
+    kx = 111_320.0 * math.cos(math.radians(a[0]))
+    ky = 110_540.0
+    dx = (b[1] - a[1]) * kx
+    dy = (b[0] - a[0]) * ky
+    n = math.hypot(dx, dy)
+    return (dx / n, dy / n) if n > 0 else (0.0, 0.0)
+
+
+def _sample_polyline(
+    points: Sequence[tuple[float, float]], step_m: float = 8.0
+) -> list[tuple[float, float, tuple[float, float]]]:
+    """폴리라인을 ``step_m`` 간격으로 표본화: [(lat, lng, 단위방향), ...]."""
+    samples: list[tuple[float, float, tuple[float, float]]] = []
+    for a, b in zip(points, points[1:]):
+        d = haversine_m(a[0], a[1], b[0], b[1])
+        n = max(1, int(math.ceil(d / step_m)))
+        direction = _polyline_dir(a, b)
+        for i in range(n):
+            t = i / n
+            samples.append(
+                (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, direction)
+            )
+    if len(points) >= 2:
+        last_dir = _polyline_dir(points[-2], points[-1])
+        samples.append((points[-1][0], points[-1][1], last_dir))
+    return samples
+
+
+def _nearest_segment(
+    p: tuple[float, float], points: Sequence[tuple[float, float]]
+) -> tuple[float, tuple[float, float]]:
+    """점 p 에서 폴리라인까지 최소 거리와 그 최근접 구간의 단위 방향."""
+    best = float("inf")
+    best_dir = (0.0, 0.0)
+    for a, b in zip(points, points[1:]):
+        d = _pt_seg_dist_m(p, a, b)
+        if d < best:
+            best = d
+            best_dir = _polyline_dir(a, b)
+    return best, best_dir
+
+
+def polyline_nearby_fraction(
+    points_a: Sequence[tuple[float, float]],
+    points_b: Sequence[tuple[float, float]],
+    radius_m: float = ARTERIAL_NEARBY_RADIUS_M,
+    min_parallel_dot: float = 0.7,
+) -> float:
+    """선 A 표본점 중 선 B와 ``radius_m`` 이내에서 나란히(방향 유사) 달리는 비율(0~1).
+
+    단순히 가까운 점만 세면 교차로에서 수직으로 지나가는 차도도 잡히므로,
+    최근접 구간의 방향 벡터 내적으로 병렬 여부(기본 |dot| ≥ 0.7, 약 45° 이내)를
+    함께 판정한다.
+    """
+    if len(points_a) < 2 or len(points_b) < 2:
+        return 0.0
+    samples = _sample_polyline(points_a)
+    if not samples:
+        return 0.0
+    near = 0
+    for lat, lng, a_dir in samples:
+        dist, b_dir = _nearest_segment((lat, lng), points_b)
+        if dist <= radius_m:
+            dot = abs(a_dir[0] * b_dir[0] + a_dir[1] * b_dir[1])
+            if dot >= min_parallel_dot:
+                near += 1
+    return near / len(samples)
+
+
+def annotate_adjacent_arterials(
+    segments: Sequence[Segment],
+    radius_m: float = ARTERIAL_NEARBY_RADIUS_M,
+    min_fraction: float = ARTERIAL_NEARBY_MIN_FRACTION,
+) -> Sequence[Segment]:
+    """``lanes`` 가 없는 세그먼트에 인접 2차선 이상 차도의 ``lanes``·``arterial_nearby`` 보강.
+
+    한국 OSM에서는 보행로(footway/sidewalk)가 차도와 별도 way로 분리되어 있어
+    보행로에 lanes 태그가 없는 경우가 많다. 같은 Overpass 응답 안의 차도 중
+    25m 이내에 병렬로 붙어 있는 것을 찾아 차로 수를 복사하고 표시해 둔다.
+    """
+    roads = [
+        s
+        for s in segments
+        if s.geometry and len(s.geometry) >= 2 and _is_arterial_roadway(s)
+    ]
+    if not roads:
+        return segments
+    for seg in segments:
+        if seg.lanes is not None or seg.is_park or not seg.geometry or len(seg.geometry) < 2:
+            continue
+        if seg.osm_way_id is not None and any(r.osm_way_id == seg.osm_way_id for r in roads):
+            continue
+        best: Optional[Segment] = None
+        best_frac = 0.0
+        for road in roads:
+            if road is seg:
+                continue
+            frac = polyline_nearby_fraction(seg.geometry, road.geometry, radius_m)
+            if frac > best_frac:
+                best, best_frac = road, frac
+        if best is not None and best_frac >= min_fraction:
+            seg.arterial_nearby = True
+            seg.lanes = _inferred_lanes(best)
+            seg.arterial_nearby_name = best.name
+            seg.road_env = guess_road_env(seg)
+    return segments
 
 
 def parse_overpass_ways(elements: Sequence[dict[str, Any]]) -> list[Segment]:
@@ -529,6 +704,7 @@ def parse_overpass_ways(elements: Sequence[dict[str, Any]]) -> list[Segment]:
         )
         seg.road_env = guess_road_env(seg)
         segments.append(seg)
+    annotate_adjacent_arterials(segments)
     return segments
 
 
@@ -601,6 +777,9 @@ def _overpass_query_bbox(
 
 
 def _run_overpass_query(query: str, timeout: float) -> list[dict[str, Any]]:
+    cached = _overpass_cache.get(query)
+    if cached is not None:
+        return cached
     last_err: Optional[Exception] = None
     deadline = time.monotonic() + max(timeout * 2.5, timeout + 10.0)
     for url in OVERPASS_URLS:
@@ -616,6 +795,7 @@ def _run_overpass_query(query: str, timeout: float) -> list[dict[str, Any]]:
             elements = payload.get("elements")
             if not isinstance(elements, list):
                 raise RuntimeError("Overpass 응답에 elements가 없습니다")
+            _overpass_cache.set(query, elements)
             return elements
         except Exception as exc:  # noqa: BLE001 — 다음 미러로 재시도
             last_err = exc
@@ -676,6 +856,11 @@ def fetch_elevations(
     try:
         for i in range(0, len(points), 100):
             chunk = points[i : i + 100]
+            chunk_key = ("elev", tuple((round(float(p[0]), 5), round(float(p[1]), 5)) for p in chunk))
+            cached = _elevation_cache.get(chunk_key)
+            if cached is not None:
+                result.extend(cached)
+                continue
             params = {
                 "latitude": ",".join(f"{p[0]:.6f}" for p in chunk),
                 "longitude": ",".join(f"{p[1]:.6f}" for p in chunk),
@@ -684,7 +869,9 @@ def fetch_elevations(
             elevs = payload.get("elevation")
             if not isinstance(elevs, list) or len(elevs) != len(chunk):
                 raise ValueError("고도 응답 형식이 예상과 다릅니다")
-            result.extend(float(v) for v in elevs)
+            values = [float(v) for v in elevs]
+            _elevation_cache.set(chunk_key, values)
+            result.extend(values)
         return result
     except Exception:
         if not allow_fallback:
@@ -777,6 +964,9 @@ def fetch_foot_routes(
 ) -> list[dict[str, Any]]:
     """FOSSGIS OSRM 보행 프로필로 대안 경로(최대 3개)를 조회."""
     coords = f"{origin.lng:.6f},{origin.lat:.6f};{destination.lng:.6f},{destination.lat:.6f}"
+    cached = _osrm_cache.get(coords)
+    if cached is not None:
+        return cached
     url = f"{OSRM_FOOT_URL}/{coords}"
     payload = _http_json(
         url,
@@ -791,6 +981,7 @@ def fetch_foot_routes(
     routes = payload.get("routes") or []
     if not routes:
         raise RuntimeError("OSRM 보행 경로 응답이 비어 있습니다")
+    _osrm_cache.set(coords, routes)
     return routes
 
 

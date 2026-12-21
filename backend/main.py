@@ -7,6 +7,7 @@
 엔드포인트:
     GET  /health            — 헬스 체크
     GET  /api/presets       — 시안 프리셋 코스 목록(모바일 구간 선택용)
+    GET  /api/places/search — 장소 검색(Nominatim + 프리셋 로컬 매칭 폴백)
     POST /api/routes/walk   — 출발/도착 좌표 + 옵션 → 옵션별 순위가 매겨진 후보 경로 3개
 """
 
@@ -15,21 +16,34 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 try:  # 패키지/단독 실행 모두 지원
-    from . import osm_client, scoring
+    from . import osm_client, places, scoring
+    from .cache import TTLCache
     from .osm_client import LatLng, PRESET_COURSES
 except ImportError:  # pragma: no cover
     import osm_client
+    import places
     import scoring
+    from cache import TTLCache
     from osm_client import LatLng, PRESET_COURSES
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 MIN_TRIP_M = 20.0
 MAX_TRIP_M = 40_000.0
+#: 동일 출발·도착 좌표의 경로 해석 결과를 재사용하는 짧은 TTL 캐시(초)
+ROUTE_CACHE_TTL_S = 120.0
+_route_cache = TTLCache(ttl=ROUTE_CACHE_TTL_S, maxsize=64)
+
+
+def clear_caches() -> None:
+    """메인·외부 클라이언트의 인메모리 캐시를 모두 비운다(테스트용)."""
+    _route_cache.clear()
+    osm_client.clear_caches()
+    places.clear_caches()
 
 app = FastAPI(
     title="도보 길찾기 API",
@@ -121,6 +135,10 @@ class SegmentOut(BaseModel):
     is_park: bool
     shaded: bool
     lit: Optional[bool] = None
+    arterial_nearby: bool = Field(
+        default=False,
+        description="인접(25m 내) 2차선 이상 차도와 매칭돼 lanes 를 보강한 세그먼트 여부",
+    )
     avg_slope_pct: float = Field(description="구간 평균 경사도(%, 내리막 −)")
     max_slope_pct: float = Field(description="구간 최대 |경사|(%)")
     ascent_m: float = Field(description="구간 누적 상승(m)")
@@ -191,6 +209,18 @@ class PresetsResponse(BaseModel):
     presets: list[PresetOut]
 
 
+class PlaceOut(BaseModel):
+    name: str
+    address: str
+    lat: float
+    lon: float
+    source: str = Field(description="nominatim | local")
+
+
+class PlaceSearchResponse(BaseModel):
+    places: list[PlaceOut]
+
+
 # ── 직렬화 도우미 ─────────────────────────────────────────────────────
 def _pick_weights(payload: WalkRoutesRequest) -> Optional[dict[str, float]]:
     if payload.weights is not None and sum(
@@ -238,6 +268,7 @@ def _serialize_route(scored: scoring.ScoredRoute) -> RouteOut:
                 is_park=seg.is_park,
                 shaded=seg.shaded,
                 lit=seg.lit,
+                arterial_nearby=seg.arterial_nearby,
                 avg_slope_pct=avg_slope,
                 max_slope_pct=seg_max_slope,
                 ascent_m=ascent,
@@ -315,6 +346,23 @@ def presets() -> PresetsResponse:
     )
 
 
+@app.get("/api/places/search", response_model=PlaceSearchResponse)
+def search_places(
+    q: str = Query(..., min_length=1, description="검색어(장소명·주소)"),
+    lat: Optional[float] = Query(None, ge=-90, le=90, description="현재 위치 위도(주변 우선)"),
+    lon: Optional[float] = Query(None, ge=-180, le=180, description="현재 위치 경도(주변 우선)"),
+    allow_live: bool = Query(True, description="False면 외부 호출 없이 프리셋 로컬 매칭만 사용"),
+    limit: int = Query(8, ge=1, le=20),
+) -> PlaceSearchResponse:
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="검색어를 입력해 주세요.")
+    results = places.search_places(
+        query, lat=lat, lon=lon, allow_live=allow_live, limit=limit
+    )
+    return PlaceSearchResponse(places=[PlaceOut(**item) for item in results])
+
+
 @app.post("/api/routes/walk", response_model=WalkRoutesResponse)
 def walk_routes(payload: WalkRoutesRequest) -> WalkRoutesResponse:
     origin = LatLng(payload.origin.lat, payload.origin.lng)
@@ -331,7 +379,20 @@ def walk_routes(payload: WalkRoutesRequest) -> WalkRoutesResponse:
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    resolution = osm_client.resolve_walk_routes(origin, destination, allow_live=payload.allow_live)
+    # 출발·도착 좌표 해석 결과는 짧은 TTL 로 캐시한다. 옵션(가중치)이 바뀌어도
+    # 같은 경로 후보에 순위만 다시 매기면 되므로 반복 토글이 빠르다.
+    cache_key = (
+        round(origin.lat, 5),
+        round(origin.lng, 5),
+        round(destination.lat, 5),
+        round(destination.lng, 5),
+        bool(payload.allow_live),
+    )
+
+    resolution = _route_cache.get(cache_key)
+    if resolution is None:
+        resolution = osm_client.resolve_walk_routes(origin, destination, allow_live=payload.allow_live)
+        _route_cache.set(cache_key, resolution)
     ranked = scoring.rank_routes(resolution.routes, weights)
 
     if len(ranked) < 3:

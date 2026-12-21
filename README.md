@@ -9,15 +9,15 @@
 
 | 구분 | 내용 | 상태 |
 | --- | --- | --- |
-| 모바일 앱 | React Native **Expo SDK 58** + TypeScript (`mobile/`) | 타입체크(`tsc --noEmit`)·iOS JS 번들(Metro export) 통과 |
-| 백엔드 | Python **FastAPI** (`backend/`) — 스코어링 엔진 + OSM/고도 클라이언트 | 테스트 **54개 전체 통과** (`pytest`) |
-| 스코어링 엔진 | 4개 옵션 차원 점수(0~100) + 가중 평균 랭킹, 고도 프로파일 분석 | 단위 테스트 44개 |
+| 모바일 앱 | React Native **Expo SDK 58** + TypeScript (`mobile/`) — 출발/도착 장소 검색·GPS(`expo-location`)·프리셋 3곳 | 타입체크(`tsc --noEmit`)·iOS JS 번들(Metro export) 통과 |
+| 백엔드 | Python **FastAPI** (`backend/`) — 스코어링 엔진 + OSM/고도/장소 검색 클라이언트 + TTL 캐시 | 테스트 **76개 전체 통과** (`pytest`) |
+| 스코어링 엔진 | 4개 옵션 차원 점수(0~100) + 가중 평균 랭킹, 고도 프로파일 분석, 인접 차도 매칭 보강 | 단위 테스트 44개 |
 | 데이터 | 무료 공개 API(Overpass · OSRM foot · Open-Meteo 고도) + 시안 예시 데이터 폴백 | 실시간 호출·폴백 모두 동작 확인 |
 | 시안 코스 | 상도역→은천동작은도서관 / 보라매역→김영삼도서관 / 서울시청→동대문 문구거리 | 경로 3개 × 3개 코스 = 9개 후보 경로 |
 
 ### 어떻게 동작하나
-1. 앱에서 **구간(3개 프리셋)** 과 **보행 옵션(4개 토글)** 을 고릅니다.
-2. 옵션을 켜고 끌 때마다 앱이 백엔드 `POST /api/routes/walk`를 호출합니다.
+1. 앱에서 **출발지·도착지**를 검색(또는 프리셋 3곳 선택 / **내 위치** / 출발↔도착 바꾸기)하고 **보행 옵션(4개 토글)** 을 고릅니다.
+2. 옵션을 켜고 끌 때마다 앱이 백엔드 `POST /api/routes/walk`를 호출합니다(백엔드는 짧은 TTL 캐시로 반복 토글을 빠르게 처리).
 3. 백엔드는 후보 경로 3개를 옵션 가중치로 채점·순위 매겨 **경로 카드(점수·소요 시간·누적 상승·최대 경사·보행로 확보율·2차선↑ 도로변 비율)**, **고도 프로파일**, **구간별 도로 환경**을 돌려줍니다.
 4. 앱은 1순위 경로를 추천 배지와 함께 맨 위에 두고, 선택한 경로의 **SVG 미니 지도**, **인터랙티브 고도 차트**, **구간별 안내**를 그립니다. 차트를 끌면 거리·해발고도·경사도·도로 환경 수치와 지도 마커가 함께 움직입니다.
 
@@ -28,23 +28,30 @@
 ```
 ┌─────────────────────────────── 모바일 앱 (Expo Go / iOS·Android) ───────────────────────────────┐
 │  App.tsx                                                                                       │
+│   ├─ 출발지·도착지 카드 (장소 검색 · 내 위치(GPS) · 출발↔도착 바꾸기)                             │
 │   ├─ 구간 선택 칩 (시안 프리셋 3곳)                                                              │
+│   ├─ PlaceSearchModal.tsx  장소 검색 모달 (GET /api/places/search)                               │
 │   ├─ OptionChips.tsx       보행 옵션 4토글 (walk / arterial / gentle / park)                     │
 │   ├─ RouteCard.tsx         경로 비교 카드 (점수·추천 배지·4개 핵심 지표)                            │
 │   ├─ RouteMap.tsx          SVG 미니 지도 (구간 색상·출발/도착 핀·현재 지점 마커)                    │
 │   ├─ ElevationChart.tsx    SVG 고도 차트 (PanResponder 드래그/탭, 접근성 adjustable)              │
-│   └─ src/api/routes.ts     fetch 클라이언트 (EXPO_PUBLIC_API_URL)                                │
+│   └─ src/api/routes.ts     fetch 클라이언트 (EXPO_PUBLIC_API_URL, 장소 검색 포함)                 │
 └───────────────────────────────────────────┬────────────────────────────────────────────────────┘
                                             │ POST /api/routes/walk  {origin, destination, options | weights}
+                                            │ GET  /api/places/search?q=...&lat=...&lon=...
                                             ▼
 ┌─────────────────────────────── 백엔드 (FastAPI, backend/) ──────────────────────────────────────┐
-│  main.py        요청 검증(Pydantic) · 응답 직렬화 · CORS · /health · /api/presets · /api/routes/walk│
+│  main.py        요청 검증(Pydantic) · 응답 직렬화 · CORS · 캐시 · /health · /api/presets ·       │
+│                 /api/places/search · /api/routes/walk                                           │
+│  places.py      장소 검색: Nominatim(한국어·한국) + 프리셋 로컬 매칭 폴백                        │
+│  cache.py       인메모리 TTL·LRU 캐시 (경로 해석 · Overpass/OSRM/고도/Nominatim 질의)            │
 │  scoring.py     순수 함수 스코어링 엔진                                                          │
 │                 · 세그먼트 품질: walk_quality / arterial_quality / park_quality                   │
 │                 · 고도 분석: 누적 상승·하강, 최대 경사, 급경사(>6%) 비율                            │
 │                 · 차원 점수 4종(0~100) + 가중 평균 → 순위·추천 배지                                 │
 │  osm_client.py  데이터 수집 + 폴백                                                                │
 │                 · Overpass API  도로 태그(highway·sidewalk·lanes·incline·surface…)               │
+│                 · 인접 차도 매칭: lanes 없는 보행로에 25m 내 병렬 2차선↑ 차도의 lanes 보강          │
 │                 · OSRM foot     보행 대안 경로 + 도로명 스텝                                       │
 │                 · Open-Meteo    격자 고도(DEM)                                                   │
 │                 · 시안 예시 데이터셋(서울 3코스 × 3경로) — 실패/프리셋 시 폴백                        │
@@ -82,25 +89,29 @@ projects/walk-nav-app/
 ├── README.md
 ├── .gitignore
 ├── backend/
-│   ├── main.py             FastAPI 앱: GET /health, GET /api/presets, POST /api/routes/walk
+│   ├── main.py             FastAPI 앱: GET /health, GET /api/presets, GET /api/places/search, POST /api/routes/walk
 │   ├── scoring.py          핵심 스코어링 엔진 (세그먼트 품질·고도 분석·가중 랭킹)
-│   ├── osm_client.py       Overpass / OSRM foot / Open-Meteo 클라이언트 + 시안 예시 데이터 빌더 + 폴백
+│   ├── osm_client.py       Overpass / OSRM foot / Open-Meteo 클라이언트 + 인접 차도 매칭 + 시안 예시 데이터 빌더 + 폴백
+│   ├── places.py           Nominatim 장소 검색 + 프리셋 장소 로컬 매칭 폴백
+│   ├── cache.py            인메모리 TTL·LRU 캐시
 │   ├── demo_source.json    시안 미니앱에서 추출한 서울 3코스 × 3경로 원본 데이터
 │   ├── requirements.txt
 │   ├── test_scoring.py     스코어링 단위 테스트 44개
-│   └── test_api.py         FastAPI 스모크 테스트 10개 (네트워크 없이 실행)
+│   ├── test_api.py         FastAPI 스모크 테스트 10개 (네트워크 없이 실행)
+│   └── test_phase2.py      Phase 2 테스트 22개 (장소 검색·인접 차도 매칭·TTL 캐시, 네트워크 없이 실행)
 └── mobile/
-    ├── App.tsx             메인 화면 (구간·옵션·경로 비교·지도·고도 차트·구간 상세)
+    ├── App.tsx             메인 화면 (출발/도착 검색·내 위치·프리셋·옵션·경로 비교·지도·고도 차트·구간 상세)
     ├── index.ts            registerRootComponent(App)
-    ├── app.json            Expo 설정 (SDK 58, 자동 다크모드, iOS/Android 식별자)
-    ├── package.json / package-lock.json
+    ├── app.json            Expo 설정 (SDK 58, 자동 다크모드, iOS/Android 식별자, 위치 권한 문구·expo-location 플러그인)
+    ├── package.json / package-lock.json  (expo-location 포함)
     ├── tsconfig.json       expo/tsconfig.base + strict
     ├── .env.example        EXPO_PUBLIC_API_URL 예시
     └── src/
-        ├── types/route.ts              API 응답·옵션·프리셋 타입
-        ├── api/routes.ts               백엔드 클라이언트 + 프리셋 코스 + 옵션→가중치 변환
+        ├── types/route.ts              API 응답·옵션·프리셋·장소 검색 타입
+        ├── api/routes.ts               백엔드 클라이언트 (경로·장소 검색) + 프리셋 코스 + 옵션→가중치 변환
         ├── theme.ts                    밝은/다크 팔레트 (시안 house-look 토큰)
         └── components/
+            ├── PlaceSearchModal.tsx    출발지·도착지 장소 검색 모달
             ├── OptionChips.tsx         보행 옵션 토글 4종
             ├── RouteCard.tsx           경로 비교 카드
             ├── ElevationChart.tsx      인터랙티브 고도 차트 (드래그·탭·접근성)
@@ -120,6 +131,31 @@ projects/walk-nav-app/
 
 #### `GET /api/presets`
 시안 프리셋 코스 3곳의 id·이름·메타·출발/도착 좌표를 반환합니다. (모바일은 같은 목록을 상수로도 보관)
+
+#### `GET /api/places/search`
+장소 이름·주소로 검색합니다. OpenStreetMap **Nominatim**(`accept-language=ko`, `countrycodes=kr`, `lat`/`lon` 주변 viewbox 우선)으로 찾고, 네트워크 실패·결과 없음 시 프리셋 장소(상도역, 은천동작은도서관, 보라매역, 김영삼도서관, 서울시청, 동대문 문구거리 등) 로컬 매칭으로 폴백합니다. 동일 질의는 300초 TTL 캐시.
+
+| 쿼리 | 설명 |
+| --- | --- |
+| `q` | 검색어(필수, 공백만 있으면 422) |
+| `lat`, `lon` | 현재 위치(선택) — 있으면 주변을 우선 편향 |
+| `allow_live` | `false`면 Nominatim 호출 없이 로컬 매칭만 사용(테스트·오프라인용) |
+| `limit` | 최대 결과 수(기본 8) |
+
+```json
+{
+  "places": [
+    {
+      "name": "상도역",
+      "address": "상도역, 상도로, 상도1동, 동작구, 서울특별시, 06968, 대한민국",
+      "lat": 37.501894,
+      "lon": 126.948525,
+      "source": "nominatim"
+    }
+  ]
+}
+```
+`source`는 `nominatim`(실시간) 또는 `local`(프리셋 폴백)입니다.
 
 #### `POST /api/routes/walk`
 
@@ -168,7 +204,7 @@ projects/walk-nav-app/
           "index": 0, "id": "c1r2-s1", "name": "상도7길 보행자우선도로",
           "start_m": 0, "end_m": 297, "length_m": 297.0,
           "highway": "living_street", "sidewalk": null, "lanes": 1, "width_m": 4.0,
-          "has_stairs": false, "is_park": false, "shaded": false,
+          "has_stairs": false, "is_park": false, "shaded": false, "lit": true, "arterial_nearby": false,
           "avg_slope_pct": 1.0, "max_slope_pct": 1.5, "ascent_m": 3.1,
           "walk_quality": 0.97, "arterial_quality": 0.0, "park_quality": 0.0,
           "road_env": "보행자우선도로 · 차도 겸용 폭 4m",
@@ -186,7 +222,7 @@ projects/walk-nav-app/
 | 품질 | 규칙 요약 |
 | --- | --- |
 | `walk_quality` (보행자로 확보) | 보행자전용·공원·보행로(`footway/pedestrian/path/cycleway`) = **1.0**, 보행자우선도로(`living_street`) = 0.97, 분리된 양쪽/분리 인도(`sidewalk=both/separate`) = 0.92, 한쪽 인도 = 0.80, `sidewalk=no` = 0.08, 태그 미기재 도로는 위계별 0.05~0.50, 계단(`steps`) = 0.85. 보도 폭 <1.2m는 ×0.75, ≥2.5m는 +0.03 |
-| `arterial_quality` (2차선 이상 도로변) | **`lanes ≥ 2`** 이고 차도와 분리된 인도(`both/separate`=1.0, `left/right/yes`=0.8, 미기재=0.35, `no`=0). 보행자전용로·공원길·골목(`service`)은 0 |
+| `arterial_quality` (2차선 이상 도로변) | **`lanes ≥ 2`** 이고 차도와 분리된 인도(`both/separate`=1.0, `left/right/yes`=0.8, 미기재=0.35, `no`=0). 보행자전용로·공원길·골목(`service`)은 0 — 단, 인접 차도 매칭으로 `arterial_nearby=true`가 된 보행로는 `lanes ≥ 2`이면 1.0(공원길 제외) |
 | `park_quality` (공원·그늘길) | 공원 내부 길(`is_park`) = 1.0, 가로수 그늘길(`shaded`) = 0.5 |
 
 #### 경로 지표
@@ -220,9 +256,11 @@ score = Σ(weight_k × dim_k) / Σ(weight_k)        (0~100, 가중치 합이 0�
 ### 5.3 데이터 소스 (`osm_client.py`)
 | 소스 | 용도 | 사용처 |
 | --- | --- | --- |
-| **Overpass API** (미러 4곳 순차 시도) | `highway`, `sidewalk`, `lanes`, `width`, `incline`, `surface`, `lit` 등 도로 태그. 경로 선 주변 `around:80m` 우선 조회, 실패 시 bbox 재시도 | 실시간 `live` |
-| **OSRM foot** (`routing.openstreetmap.de/routed-foot`) | 보행 대안 경로(최대 3개)·도로명 스텝·형상 | 실시간 `live` |
-| **Open-Meteo Elevation** | 50m 간격 경로 샘플의 해발고도(요청당 100점씩 청크) | 실시간 `live` |
+| **Overpass API** (미러 4곳 순차 시도) | `highway`, `sidewalk`, `lanes`, `width`, `incline`, `surface`, `lit` 등 도로 태그. 경로 선 주변 `around:80m` 우선 조회, 실패 시 bbox 재시도. 응답 120초 TTL 캐시 | 실시간 `live` |
+| **인접 차도 매칭** (`osm_client.annotate_adjacent_arterials`) | `lanes` 태그가 없는 보행로/세그먼트에 같은 Overpass 결과 안의 25m 내 병렬 2차선↑ 차도(`primary|secondary|tertiary|trunk` 또는 `lanes≥2`)를 찾아 `lanes`·`arterial_nearby` 보강 → `arterial_quality` 반영 | 실시간 `live` |
+| **OSRM foot** (`routing.openstreetmap.de/routed-foot`) | 보행 대안 경로(최대 3개)·도로명 스텝·형상. 응답 120초 TTL 캐시 | 실시간 `live` |
+| **Open-Meteo Elevation** | 50m 간격 경로 샘플의 해발고도(요청당 100점씩 청크). 청크 300초 TTL 캐시 | 실시간 `live` |
+| **Nominatim** (`nominatim.openstreetmap.org/search`) | 장소·주소 검색(한국어·한국 한정, 주변 우선). 300초 TTL 캐시 + 로컬 프리셋 폴백 | `GET /api/places/search` |
 | **합성 지형** | 고도 API 실패 시 결정적 구릉 함수(서울 기준) | `live` 내부 폴백 |
 | **시안 예시 데이터셋** (`demo_source.json`) | 서울 3코스 × 3경로(세그먼트 속성·PCHIP 고도·지오메트리) | `demo`, `demo-fallback` |
 
@@ -234,12 +272,13 @@ score = Σ(weight_k × dim_k) / Σ(weight_k)        (0~100, 가중치 합이 0�
 
 ### 화면 구성 (`App.tsx`)
 1. **헤더**: "도보 길찾기" + 안내 문구
-2. **구간**: 가로 스크롤 3개 프리셋 칩 (선택 시 재조회·1순위로 리셋)
-3. **보행 옵션**: `OptionChips` 2열 그리드 — 켜진 칩은 반전 표면 + ✓
-4. **경로 비교**: `RouteCard` 목록 (추천 배지, 점수, 진행 바, `N분 · N.Nkm`, 누적 상승/최대 경사/보행로 확보/2차선↑ 도로변). 선택 카드에 2px 테두리
-5. **상세 카드**: 경로명·적합도 점수·산출 기준 → `RouteMap`(구간 색상·핀·마커) → 범례 → `ElevationChart`(드래그/탭) → 거리·해발고도·경사도·도로 환경 4칸 판독
-6. **구간별 안내**: 색 점, 구간명, 거리 범위, 도로 환경, 경사 태그(오르막/내리막/평탄) + 계단/공원 태그
-7. **하단 안내**: 데이터 출처(`demo`/`live`/`demo-fallback`)와 폴백 사유
+2. **출발지·도착지**: 현재 출발/도착 이름·주소 표시, 누르면 `PlaceSearchModal`로 장소 검색(`GET /api/places/search`), **⇅ 바꾸기**, **📍 내 위치**(`expo-location` 권한 요청 후 GPS 좌표를 출발지로 설정)
+3. **구간**: 가로 스크롤 3개 프리셋 칩 (선택 시 출발/도착을 프리셋 좌표로 되돌리고 재조회·1순위로 리셋)
+4. **보행 옵션**: `OptionChips` 2열 그리드 — 켜진 칩은 반전 표면 + ✓
+5. **경로 비교**: `RouteCard` 목록 (추천 배지, 점수, 진행 바, `N분 · N.Nkm`, 누적 상승/최대 경사/보행로 확보/2차선↑ 도로변). 선택 카드에 2px 테두리
+6. **상세 카드**: 경로명·적합도 점수·산출 기준 → `RouteMap`(구간 색상·핀·마커) → 범례 → `ElevationChart`(드래그/탭) → 거리·해발고도·경사도·도로 환경 4칸 판독
+7. **구간별 안내**: 색 점, 구간명, 거리 범위, 도로 환경, 경사 태그(오르막/내리막/평탄) + 계단/공원 태그
+8. **하단 안내**: 데이터 출처(`demo`/`live`/`demo-fallback`)와 폴백 사유
 
 ### 시안 UX와의 대응
 | 시안 (HTML) | 모바일 (React Native) |
@@ -300,10 +339,11 @@ python -m pytest test_scoring.py -v # 스코어링 엔진만
 
 | 항목 | 명령 | 결과 |
 | --- | --- | --- |
-| 백엔드 전체 테스트 | `python -m pytest -q` (backend) | ✅ **54 passed** (스코어링 44 + API 10, 0.4초) |
-| 모바일 타입체크 | `tsc --noEmit` (Expo SDK 58 의존성 설치 상태) | ✅ 오류 0 |
-| Expo 설정 검증 | `expo config --type public` | ✅ `sdkVersion: 58.0.0`, iOS/Android 인식 |
-| iOS JS 번들 | `expo export --platform ios --max-workers 1` | ✅ 726 모듈, Hermes 번들 1.7MB 생성 |
+| 백엔드 전체 테스트 | `python -m pytest -q` (backend) | ✅ **76 passed** (스코어링 44 + API 10 + Phase 2 22, 0.46초) |
+| 모바일 타입체크 | `npx tsc --noEmit` (Expo SDK 58 의존성 설치 상태) | ✅ 오류 0 |
+| Expo 설정 검증 | `npx expo config --type public` | ✅ `sdkVersion: 58.0.0`, iOS/Android·위치 권한 문구 인식 |
+| iOS JS 번들 | `npx expo export --platform ios --max-workers 1` | ✅ 734 모듈, Hermes 번들 1.8MB 생성 |
+| 장소 검색(실시간) | `GET /api/places/search?q=상도역&lat=37.50&lon=126.94` | ✅ Nominatim 결과(`source: nominatim`) + 프리셋 로컬 폴백 테스트 통과 |
 | 실시간 경로(서울시청 부근→동대문 부근, 프리셋 외 좌표) | `POST /api/routes/walk` | ✅ `source: live`, OSRM 대안 2개, 소요 ~9초(미러 상태에 따라 18초) |
 | 실패 폴백 | 네트워크 차단/Overpass 오류 상황 | ✅ `source: demo-fallback` + `notice`, 예시 3경로 반환 |
 | 프리셋 요청 | `POST /api/routes/walk` (c1~c3) | ✅ `source: demo`, 3경로, 옵션별 1순위 전환 확인 |
@@ -324,6 +364,7 @@ python -m pytest test_scoring.py -v # 스코어링 엔진만
 | **Open-Meteo Elevation** (현재 사용 중) | 격자 고도(DEM) | 비상업 무료(일일 호출 한도) | 상업 이용 시 유료 플랜 | 불필요(무료), 상업 시 키 |
 | **Overpass API** (현재 사용 중) | OSM 도로 태그 | 공개 미러 무료(이용 정책·속도 제한 있음) | 자체 호스팅 서버 비용(소형 VPS 월 1~2만 원대) 또는 Geofabrik 추출본 | 불필요 |
 | **OSRM foot** (현재 사용 중) | 보행 대안 경로 | FOSSGIS 공개 서버 무료(대량 호출 금지) | 자체 호스팅 또는 GraphHopper/Valhalla 유료 API | 불필요 |
+| **Nominatim** (현재 사용 중) | 장소·주소 검색 | 공개 서버 무료(초당 1회 권장·대량 금지) | 자체 호스팅 또는 카카오/네이버 지오코더(위 표 참고) | 불필요 |
 
 **예상 월 비용 시나리오**
 * **개인/프로토타입(현재 구성)**: 0원 (무료 공개 API + 시안 데이터 폴백)
@@ -340,18 +381,19 @@ python -m pytest test_scoring.py -v # 스코어링 엔진만
 * [x] Expo(React Native + TypeScript) 앱: 구간 선택·옵션 토글·경로 비교·SVG 지도·인터랙티브 고도 차트·구간별 안내
 * [x] Metro 번들·타입체크·Expo 설정 검증
 
-### Phase 2 — 실제 데이터 품질 고도화 (2~4주)
+### Phase 2 — 실제 데이터 품질 고도화 (2~4주) ✅ (핵심 기능 완료)
 * [ ] **지도 교체**: `RouteMap` 자리에 MapLibre(무료 벡터 타일) 또는 카카오/네이버 지도 SDK 연결, 경로 폴리라인·핀·현재 위치 표시
-* [ ] **보행 데이터 보강**: 한국 OSM의 `sidewalk`/`lanes` 태그 희소성 보완
-  * 인접 차도 way와의 병렬 매칭(보도 way 옆 15m 내 `lanes ≥ 2` 차도way를 찾아 `arterial` 판정에 반영)
-  * `footway=sidewalk`, `sidewalk:both/left/right`, `sidewalk:width` 태그 파싱 확장
-  * 지자체 보행자우선도로·보행자전용도로·공원 데이터(국가공간정보/지자체 오픈데이터) 보강
+* [x] **보행 데이터 보강**: 한국 OSM의 `sidewalk`/`lanes` 태그 희소성 보완
+  * [x] 인접 차도 way와의 병렬 매칭(보행로 옆 25m 내 `lanes ≥ 2` 또는 `primary|secondary|tertiary|trunk` 차도way를 찾아 `lanes`·`arterial_nearby` 보강 → `arterial_quality` 반영)
+  * [ ] `footway=sidewalk`, `sidewalk:both/left/right`, `sidewalk:width` 태그 파싱 확장
+  * [ ] 지자체 보행자우선도로·보행자전용도로·공원 데이터(국가공간정보/지자체 오픈데이터) 보강
+* [x] **장소 검색 + GPS**: `GET /api/places/search`(Nominatim + 프리셋 로컬 매칭 폴백), 모바일 장소 검색 모달·출발↔도착 바꾸기·`expo-location` **내 위치** 버튼
 * [ ] **고도 정밀화**: Open-Meteo 외에 VWorld/국토지리정보원 수치표고모델(DEM)로 교체·비교, 3점 이동평균 등 노이즈 스무딩(지하상가·교량 보정)
 * [ ] **경로 대안 3개 보장**: OSRM이 2개만 줄 때 우회 가중치(edge penalty)로 3번째 후보 생성, 카카오 도보 경로 조회를 교차 검증에 병행
-* [ ] **캐싱**: 경로 좌표 반올림 격자·세그먼트 태그 TTL 캐시로 외부 호출 절감
+* [x] **캐싱**: 경로 해석(출발·도착)·Overpass/OSRM/고도·Nominatim 질의 TTL 캐시(`cache.py`)로 반복 토글·재조회 시 외부 호출 절감
 
 ### Phase 3 — 사용자 기능 (4~8주)
-* [ ] 주소·장소 검색(카카오 로컬/네이버 검색) + 현재 위치(GPS) 출발지 자동 설정
+* [x] 장소 검색·현재 위치(GPS) 출발지 설정 — Phase 2에서 선행 구현
 * [ ] 옵션 개별 영속화, 최근 경로, 즐겨찾는 구간, 경로 저장·공유
 * [ ] 도보 내비게이션 모드(현재 위치 추적·방향·구간 도달 알림) 및 오프라인 캐시
 * [ ] 접근성 확장(음성 안내, 큰 글씨, 계단 회피 강조 모드), 다국어(영어·일본어·중국어)
@@ -367,7 +409,8 @@ python -m pytest test_scoring.py -v # 스코어링 엔진만
 ## 11. 알려진 한계와 참고 사항
 
 * **실시간 경로의 대안 개수**: OSRM이 대안을 2개만 반환할 수 있어 `live` 응답은 2개일 수 있습니다(시안 데이터는 항상 3개). 클라이언트는 개수에 관계없이 처리합니다.
-* **OSM 태그 커버리지**: 한국 OSM은 `sidewalk`·`lanes` 태그가 적어 실시간 경로의 `arterial` 점수가 낮게 나오거나 0이 될 수 있습니다(걷기 경로가 큰길 옆 `footway`로 매칭돼 `lanes`가 없는 경우 등). Phase 2의 병렬 차도 매칭이 해결책입니다.
+* **OSM 태그 커버리지**: 한국 OSM은 `sidewalk`·`lanes` 태그가 적어 실시간 경로의 `arterial` 점수가 낮게 나올 수 있습니다. Phase 2의 **인접 차도 매칭**(25m 내 병렬 2차선↑ 차도의 `lanes`·`arterial_nearby` 보강)으로 보완했지만, 보행로 자체가 OSM에 없거나 차도도 멀리 떨어진 경우에는 여전히 0에 가까울 수 있습니다.
+* **Nominatim 이용 정책**: 공개 Nominatim은 초당 1회 수준의 이용을 권장합니다. 앱은 동일 질의를 300초 TTL 캐시하고, 실패 시 프리셋 로컬 매칭으로 폴백하지만, 공개 서비스 단계에서는 자체 호스팅·상용 지오코더로 교체하는 것이 좋습니다.
 * **고도 노이즈**: DEM을 50m 간격으로 샘플링하면 지하상가·교량·계단에서 최대 경사가 과대 산출될 수 있습니다(실시간 테스트에서 최대 14% 관측). 시안 데이터는 PCHIP 보간으로 매끄럽습니다.
 * **시안 프리셋 좌표**는 동 단위 근사값입니다(시안이 좌표를 제공하지 않아 지명 기준으로 지정). 실서비스에서는 지오코딩 결과로 교체합니다.
 * **소요 시간 추정식**은 거리·상승·계단 기반의 단순 추정이라 시안 표기(예: 28분)와 1~3분 차이가 날 수 있습니다.
@@ -378,7 +421,7 @@ python -m pytest test_scoring.py -v # 스코어링 엔진만
 
 ## 12. 다음 단계 제안
 
-1. **GitHub 저장소 생성 후 푸시** — `projects/walk-nav-app/`을 그대로 초기 커밋으로 올리면 됩니다(`.gitignore`에 `node_modules`, `.expo`, `.venv`, `__pycache__`, `.env` 제외 규칙 포함).
+1. **GitHub 저장소 푸시** — `projects/walk-nav-app/`은 `ydham85-a11y/walk-nav-app` `main` 브랜치에 커밋·푸시되어 있습니다(`.gitignore`에 `node_modules`, `.expo`, `.venv`, `__pycache__`, `.env`, `dist` 제외 규칙 포함).
 2. **실제 기기에서 바로 확인** — 백엔드 실행 후 `mobile/.env`에 PC IP를 넣고 `npx expo start` → Expo Go로 스캔. 프리셋 3곳은 네트워크 없이 바로 동작합니다.
 3. **API 키 연결(선택)** — 지도 표시를 카카오/네이버 지도 SDK로 바꾸고 싶다면 키 발급 후 `mobile/src/components/RouteMap.tsx`를 지도 컴포넌트로 교체, 고정밀 고도를 원하면 VWorld/국토지리정보원 DEM 연동을 Phase 2로 진행합니다.
 4. **스토어 배포 준비** — `app.json`의 `bundleIdentifier`(`com.hamyeongdae.walknav`)·`package`를 원하는 값으로 바꾸고 EAS Build를 설정합니다.

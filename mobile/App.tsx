@@ -8,22 +8,49 @@ import {
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import * as Location from 'expo-location';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { API_BASE_URL, PRESET_COURSES, fetchWalkRoutes, optionsToPayload } from './src/api/routes';
 import { ElevationChart, elevationAt } from './src/components/ElevationChart';
 import { OptionChips } from './src/components/OptionChips';
+import { PlaceSearchModal } from './src/components/PlaceSearchModal';
 import { RouteCard } from './src/components/RouteCard';
 import { RouteMap, segmentKind } from './src/components/RouteMap';
 import { usePalette, type Palette, type SegmentKind } from './src/theme';
 import type {
   DimensionKey,
+  Endpoint,
+  Place,
   RouteCandidate,
   RouteSegment,
   WalkOptions,
 } from './src/types/route';
 
 const INITIAL_OPTIONS: WalkOptions = { walk: false, arterial: false, gentle: false, park: false };
+
+function presetEndpoints(course: (typeof PRESET_COURSES)[number]): {
+  origin: Endpoint;
+  destination: Endpoint;
+} {
+  const [originName, destinationName] = course.name.split('→').map((part) => part.trim());
+  return {
+    origin: {
+      lat: course.origin.lat,
+      lng: course.origin.lng,
+      name: originName || '출발지',
+    },
+    destination: {
+      lat: course.destination.lat,
+      lng: course.destination.lng,
+      name: destinationName || '도착지',
+    },
+  };
+}
+
+function formatCoord(endpoint: Endpoint): string {
+  return endpoint.address ?? `${endpoint.lat.toFixed(5)}, ${endpoint.lng.toFixed(5)}`;
+}
 
 const KIND_LABEL: Record<SegmentKind, string> = {
   walk: '보행로 양호',
@@ -65,7 +92,14 @@ function WalkNavScreen() {
   const insets = useSafeAreaInsets();
   const styles = useMemo(() => makeStyles(palette), [palette]);
 
-  const [courseId, setCourseId] = useState<string>(PRESET_COURSES[0].id);
+  const [courseId, setCourseId] = useState<string | null>(PRESET_COURSES[0].id);
+  const [origin, setOrigin] = useState<Endpoint>(() => presetEndpoints(PRESET_COURSES[0]).origin);
+  const [destination, setDestination] = useState<Endpoint>(
+    () => presetEndpoints(PRESET_COURSES[0]).destination,
+  );
+  const [searchTarget, setSearchTarget] = useState<'origin' | 'destination' | null>(null);
+  const [locating, setLocating] = useState(false);
+  const [locationNote, setLocationNote] = useState<string | null>(null);
   const [options, setOptions] = useState<WalkOptions>(INITIAL_OPTIONS);
   const [routes, setRoutes] = useState<RouteCandidate[]>([]);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
@@ -76,12 +110,13 @@ function WalkNavScreen() {
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
-  const course = useMemo(
-    () => PRESET_COURSES.find((c) => c.id === courseId) ?? PRESET_COURSES[0],
-    [courseId],
-  );
+  const searchBias = useMemo(() => {
+    if (searchTarget === 'origin') return { lat: destination.lat, lng: destination.lng };
+    if (searchTarget === 'destination') return { lat: origin.lat, lng: origin.lng };
+    return null;
+  }, [searchTarget, origin.lat, origin.lng, destination.lat, destination.lng]);
 
-  // 구간 또는 옵션이 바뀔 때마다 서버에서 옵션 반영 순위를 다시 받는다
+  // 출발지·도착지 또는 옵션이 바뀔 때마다 서버에서 옵션 반영 순위를 다시 받는다
   useEffect(() => {
     const controller = new AbortController();
     let alive = true;
@@ -90,8 +125,8 @@ function WalkNavScreen() {
 
     fetchWalkRoutes(
       {
-        origin: course.origin,
-        destination: course.destination,
+        origin: { lat: origin.lat, lng: origin.lng },
+        destination: { lat: destination.lat, lng: destination.lng },
         options: optionsToPayload(options),
       },
       controller.signal,
@@ -116,7 +151,7 @@ function WalkNavScreen() {
       alive = false;
       controller.abort();
     };
-  }, [course, options, reloadTick]);
+  }, [origin, destination, options, reloadTick]);
 
   const selectedRoute = useMemo(
     () => routes.find((r) => r.id === selectedRouteId) ?? routes[0] ?? null,
@@ -126,6 +161,71 @@ function WalkNavScreen() {
   const handleToggle = useCallback((key: DimensionKey) => {
     setOptions((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
+
+  const handleSelectPreset = useCallback((c: (typeof PRESET_COURSES)[number]) => {
+    const ep = presetEndpoints(c);
+    setCourseId(c.id);
+    setOrigin(ep.origin);
+    setDestination(ep.destination);
+    setLocationNote(null);
+  }, []);
+
+  const handleSwap = useCallback(() => {
+    setOrigin(destination);
+    setDestination(origin);
+    setCourseId(null);
+    setLocationNote(null);
+  }, [origin, destination]);
+
+  const handleSelectPlace = useCallback(
+    (place: Place) => {
+      const ep: Endpoint = {
+        lat: place.lat,
+        lng: place.lon,
+        name: place.name,
+        address: place.address,
+      };
+      if (searchTarget === 'origin') setOrigin(ep);
+      else if (searchTarget === 'destination') setDestination(ep);
+      setCourseId(null);
+      setSearchTarget(null);
+      setLocationNote(null);
+    },
+    [searchTarget],
+  );
+
+  const handleUseMyLocation = useCallback(async () => {
+    if (locating) return;
+    setLocating(true);
+    setLocationNote(null);
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (!permission.granted) {
+        setLocationNote('위치 권한이 필요해요. 설정에서 위치 접근을 허용해 주세요.');
+        return;
+      }
+      const position = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.Balanced,
+      });
+      const { latitude, longitude } = position.coords;
+      setOrigin({
+        lat: latitude,
+        lng: longitude,
+        name: '내 위치',
+        address: `${latitude.toFixed(5)}, ${longitude.toFixed(5)}`,
+      });
+      setCourseId(null);
+      setLocationNote('현재 위치를 출발지로 설정했어요.');
+    } catch (err: unknown) {
+      setLocationNote(
+        err instanceof Error
+          ? `현재 위치를 가져오지 못했어요: ${err.message}`
+          : '현재 위치를 가져오지 못했어요.',
+      );
+    } finally {
+      setLocating(false);
+    }
+  }, [locating]);
 
   const handleSeek = useCallback(
     (distM: number) => {
@@ -172,6 +272,105 @@ function WalkNavScreen() {
           <Text style={styles.headSub}>고도 변화와 보행 환경을 따져 걷기 좋은 길을 골라 드려요</Text>
         </View>
 
+        {/* 출발지·도착지 검색 + 현재 위치 */}
+        <View>
+          <View style={styles.secHead}>
+            <Text style={styles.secTitle}>출발지 · 도착지</Text>
+            <Text style={styles.secSub}>검색하거나 내 위치로 설정</Text>
+          </View>
+          <View style={[styles.card, styles.endpointCard, { backgroundColor: palette.card }]}>
+            <View style={styles.endpointRow}>
+              <View style={[styles.endpointTag, { backgroundColor: palette.key }]}>
+                <Text style={[styles.endpointTagText, { color: palette.onKey }]}>출발</Text>
+              </View>
+              <Pressable
+                style={styles.endpointInfo}
+                accessibilityRole="button"
+                accessibilityLabel={`출발지 ${origin.name}, 눌러서 검색`}
+                onPress={() => setSearchTarget('origin')}
+              >
+                <Text style={[styles.endpointName, { color: palette.text }]} numberOfLines={1}>
+                  {origin.name}
+                </Text>
+                <Text style={[styles.endpointAddr, { color: palette.quiet }]} numberOfLines={1}>
+                  {formatCoord(origin)}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setSearchTarget('origin')}
+                accessibilityRole="button"
+                accessibilityLabel="출발지 검색"
+                style={({ pressed }) => [styles.endpointSearch, pressed && styles.pressed]}
+              >
+                <Text style={styles.endpointSearchText}>검색</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.endpointActions}>
+              <Pressable
+                onPress={handleSwap}
+                accessibilityRole="button"
+                accessibilityLabel="출발지와 도착지 바꾸기"
+                style={({ pressed }) => [
+                  styles.endpointAction,
+                  { backgroundColor: palette.fill },
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={[styles.endpointActionText, { color: palette.text }]}>⇅ 바꾸기</Text>
+              </Pressable>
+              <Pressable
+                onPress={handleUseMyLocation}
+                disabled={locating}
+                accessibilityRole="button"
+                accessibilityLabel="내 위치를 출발지로 설정"
+                style={({ pressed }) => [
+                  styles.endpointAction,
+                  { backgroundColor: palette.fill },
+                  pressed && styles.pressed,
+                  locating && styles.disabled,
+                ]}
+              >
+                {locating ? <ActivityIndicator size="small" color={palette.text} /> : null}
+                <Text style={[styles.endpointActionText, { color: palette.text }]}>
+                  {locating ? '위치 확인 중…' : '📍 내 위치'}
+                </Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.endpointRow}>
+              <View style={[styles.endpointTag, { backgroundColor: palette.fill }]}>
+                <Text style={[styles.endpointTagText, { color: palette.text }]}>도착</Text>
+              </View>
+              <Pressable
+                style={styles.endpointInfo}
+                accessibilityRole="button"
+                accessibilityLabel={`도착지 ${destination.name}, 눌러서 검색`}
+                onPress={() => setSearchTarget('destination')}
+              >
+                <Text style={[styles.endpointName, { color: palette.text }]} numberOfLines={1}>
+                  {destination.name}
+                </Text>
+                <Text style={[styles.endpointAddr, { color: palette.quiet }]} numberOfLines={1}>
+                  {formatCoord(destination)}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setSearchTarget('destination')}
+                accessibilityRole="button"
+                accessibilityLabel="도착지 검색"
+                style={({ pressed }) => [styles.endpointSearch, pressed && styles.pressed]}
+              >
+                <Text style={styles.endpointSearchText}>검색</Text>
+              </Pressable>
+            </View>
+
+            {locationNote ? (
+              <Text style={[styles.locationNote, { color: palette.quiet }]}>{locationNote}</Text>
+            ) : null}
+          </View>
+        </View>
+
         {/* 구간 선택 */}
         <View>
           <View style={styles.secHead}>
@@ -194,7 +393,7 @@ function WalkNavScreen() {
                   accessibilityState={{ selected: active }}
                   accessibilityLabel={`${c.name}, ${c.meta}`}
                   onPress={() => {
-                    if (!active) setCourseId(c.id);
+                    if (!active) handleSelectPreset(c);
                   }}
                   style={({ pressed }) => [
                     styles.course,
@@ -394,6 +593,15 @@ function WalkNavScreen() {
 
         <Text style={[styles.note, { color: palette.quiet }]}>{sourceNote}</Text>
       </ScrollView>
+
+      <PlaceSearchModal
+        visible={searchTarget !== null}
+        title={searchTarget === 'origin' ? '출발지 검색' : '도착지 검색'}
+        palette={palette}
+        bias={searchBias}
+        onClose={() => setSearchTarget(null)}
+        onSelect={handleSelectPlace}
+      />
     </SafeAreaView>
   );
 }
@@ -410,6 +618,30 @@ function makeStyles(palette: Palette) {
     pill: { backgroundColor: palette.fill, borderRadius: 999, paddingHorizontal: 9, paddingVertical: 3 },
     pillText: { fontSize: 11.5, fontWeight: '700', color: palette.quiet },
     headSub: { fontSize: 13, color: palette.quiet },
+
+    endpointCard: { gap: 10 },
+    endpointRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+    endpointTag: { borderRadius: 999, paddingHorizontal: 9, paddingVertical: 4, minWidth: 40, alignItems: 'center' },
+    endpointTagText: { fontSize: 11.5, fontWeight: '700' },
+    endpointInfo: { flex: 1, minWidth: 0, gap: 1, paddingVertical: 2 },
+    endpointName: { fontSize: 15.5, fontWeight: '700', letterSpacing: -0.2 },
+    endpointAddr: { fontSize: 11.5 },
+    endpointSearch: { backgroundColor: palette.fill, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 7 },
+    endpointSearchText: { fontSize: 12.5, fontWeight: '600', color: palette.text },
+    endpointActions: { flexDirection: 'row', gap: 8 },
+    endpointAction: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      minHeight: 40,
+      borderRadius: 12,
+      paddingHorizontal: 10,
+    },
+    endpointActionText: { fontSize: 12.5, fontWeight: '600' },
+    locationNote: { fontSize: 11.5, lineHeight: 17 },
+    disabled: { opacity: 0.55 },
 
     secHead: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: 8, paddingHorizontal: 2, marginBottom: 8 },
     secTitle: { fontSize: 13, fontWeight: '700', color: palette.quiet },

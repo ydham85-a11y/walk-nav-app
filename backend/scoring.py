@@ -83,6 +83,9 @@ class Segment:
     is_park: bool = False
     shaded: bool = False
     lit: Optional[bool] = None
+    #: 인접(25m 내)에 2차선 이상 차도가 있어 lanes 를 보강한 경우 True
+    arterial_nearby: bool = False
+    arterial_nearby_name: Optional[str] = None  # 매칭된 인접 차도 이름(표시용)
     max_slope_pct: Optional[float] = None  # 고도 프로파일에서 미리 구한 최대 경사(%)
     geometry: list[tuple[float, float]] = field(default_factory=list)  # [(lat, lng), ...]
     osm_way_id: Optional[int] = None
@@ -219,11 +222,20 @@ def arterial_quality(seg: Segment) -> float:
     """'2차선 이상 도로변' 정도 (차도와 분리된 밝은 큰길).
 
     차로 수가 ``ARTERIAL_MIN_LANES`` 이상이고 차도와 분리된 인도가 있어야
-    점수를 준다. 보행자전용로·공원길·골목은 0.
+    점수를 준다. 보행자전용로·공원길·골목은 0이지만, 한국 OSM에서 차도와
+    별도 way로 분리된 보행로가 인접 차도와 매칭돼 ``arterial_nearby`` 가
+    참이면 그 보행로도 큰길변으로 인정한다.
     """
     hw = _norm_highway(seg)
-    if hw in PEDESTRIAN_ONLY_HIGHWAYS or hw in {"service", "track"} or seg.is_park:
+    if hw in {"service", "track"} or seg.is_park:
         return 0.0
+    if hw in PEDESTRIAN_ONLY_HIGHWAYS:
+        if not seg.arterial_nearby:
+            return 0.0
+        if seg.lanes is None or seg.lanes < ARTERIAL_MIN_LANES:
+            return 0.0
+        # 차도와 별도 way로 분리된 보행로 자체가 인도 역할을 한다
+        return 1.0
     if seg.lanes is None or seg.lanes < ARTERIAL_MIN_LANES:
         return 0.0
 

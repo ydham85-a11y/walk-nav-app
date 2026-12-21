@@ -2,17 +2,29 @@
   "expo": {
     "name": "도보 길찾기",
     "slug": "walk-nav-app",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": false,
-      "bundleIdentifier": "com.hamyeongdae.walknav"
+      "bundleIdentifier": "com.hamyeongdae.walknav",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "현재 위치를 출발지로 설정해 주변 도보 경로를 찾기 위해 위치 정보를 사용합니다."
+      }
     },
     "android": {
       "package": "com.hamyeongdae.walknav",
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "permissions": ["ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION"]
     },
+    "plugins": [
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "현재 위치를 출발지로 설정해 주변 도보 경로를 찾기 위해 위치 정보를 사용합니다."
+        }
+      ]
+    ],
     "web": {
       "bundler": "metro"
     }
