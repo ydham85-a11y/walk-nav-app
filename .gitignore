@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Expo
+node_modules/
+.expo/
+dist/
+web-build/
+*.tsbuildinfo
+
+# 환경 변수 (API 키 등)
+.env
+.env.local
+
+# OS / 편집기
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

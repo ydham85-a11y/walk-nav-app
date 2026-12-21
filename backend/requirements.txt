@@ -1,0 +1,8 @@
+# 도보 길찾기 백엔드 (FastAPI)
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30
+pydantic>=2.7
+
+# 테스트 (test_scoring.py, test_api.py)
+pytest>=8.0
+httpx>=0.27

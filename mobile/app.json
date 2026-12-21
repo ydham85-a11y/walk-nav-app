@@ -1,0 +1,20 @@
+{
+  "expo": {
+    "name": "도보 길찾기",
+    "slug": "walk-nav-app",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.hamyeongdae.walknav"
+    },
+    "android": {
+      "package": "com.hamyeongdae.walknav",
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "bundler": "metro"
+    }
+  }
+}
